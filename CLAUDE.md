@@ -52,3 +52,11 @@ Calibration and tracking clicks must land on the **point that touches the lane p
 - Tracking: bottom of the ball (where it contacts the lane).
 
 The homography maps points on the lane plane to top-down world coordinates. A bowling ball's center sits ~4 inches above the lane, so a center-click projects to a position slightly offset from the ball's actual location on the lane. Clicking the bottom keeps the input on the plane the homography assumes, eliminating that bias.
+
+## gstack
+
+For all web browsing, use the `/browse` skill from gstack. Never use `mcp__claude-in-chrome__*` tools.
+
+Available gstack skills:
+
+`/office-hours`, `/plan-ceo-review`, `/plan-eng-review`, `/plan-design-review`, `/design-consultation`, `/design-shotgun`, `/design-html`, `/review`, `/ship`, `/land-and-deploy`, `/canary`, `/benchmark`, `/browse`, `/connect-chrome`, `/qa`, `/qa-only`, `/design-review`, `/setup-browser-cookies`, `/setup-deploy`, `/setup-gbrain`, `/retro`, `/investigate`, `/document-release`, `/document-generate`, `/codex`, `/cso`, `/autoplan`, `/plan-devex-review`, `/devex-review`, `/careful`, `/freeze`, `/guard`, `/unfreeze`, `/gstack-upgrade`, `/learn`
