@@ -13,6 +13,7 @@ from bowlbetter.autocalibrate import (
     FoulLine,
     LaneBoundary,
     PinBlob,
+    build_calib_pts_from_three_clicks,
     compute_lane_outline,
     compute_three_click_calibration,
     dedupe_pins,
@@ -31,8 +32,8 @@ from bowlbetter.autocalibrate import (
     load_lane_outline,
     save_lane_outline,
 )
-from bowlbetter.geometry import HALF_LANE_FT, PIN_DISTANCE_FT
-from bowlbetter.homography import apply_homography
+from bowlbetter.geometry import HALF_LANE_FT, PIN_DISTANCE_FT, WORLD_POINTS
+from bowlbetter.homography import apply_homography, compute_homography
 
 
 VIDEO_PATH = "data/Img 5284.mp4"
@@ -464,3 +465,41 @@ def test_draw_pin_blobs_does_not_mutate():
     assert annotated.shape == frame.shape
     assert annotated.sum() > 0
     assert frame.sum() == 0
+
+
+def test_build_calib_pts_returns_correct_shape_and_order():
+    """Bridge returns (5, 2) array in pipeline order: [1-pin, 7-pin, 10-pin, BL, BR]."""
+    # Self-consistent synthetic scene: lane recedes from y=900 (foul) up to y=250 (back).
+    # VP at (640, 100), so pin1 at world (0, 60) lands at image (640, 250) — lane-back midline.
+    bl = (200.0, 900.0)
+    br = (1080.0, 900.0)
+    vp = (640.0, 100.0)
+    back_y = 250.0
+    pin1 = (640.0, back_y)
+
+    calib_pts = build_calib_pts_from_three_clicks(bl, br, pin1, vp, back_of_lane_y=back_y)
+
+    assert calib_pts.shape == (5, 2)
+    np.testing.assert_allclose(calib_pts[0], pin1)
+    np.testing.assert_allclose(calib_pts[3], bl)
+    np.testing.assert_allclose(calib_pts[4], br)
+
+
+def test_build_calib_pts_roundtrip_homography():
+    """calib_pts → pipeline H projects the 3 real clicks back to their world coords."""
+    bl = (200.0, 900.0)
+    br = (1080.0, 900.0)
+    vp = (640.0, 100.0)
+    back_y = 250.0
+    pin1 = (640.0, back_y)  # pin1 sits on lane back midline (self-consistent)
+
+    calib_pts = build_calib_pts_from_three_clicks(bl, br, pin1, vp, back_y)
+    H_i2w = compute_homography(calib_pts, WORLD_POINTS)
+
+    bl_world = apply_homography(H_i2w, np.array(bl))
+    br_world = apply_homography(H_i2w, np.array(br))
+    pin1_world = apply_homography(H_i2w, np.array(pin1))
+
+    np.testing.assert_allclose(bl_world, [-HALF_LANE_FT, 0.0], atol=0.05)
+    np.testing.assert_allclose(br_world, [HALF_LANE_FT, 0.0], atol=0.05)
+    np.testing.assert_allclose(pin1_world, [0.0, PIN_DISTANCE_FT], atol=0.05)

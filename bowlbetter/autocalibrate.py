@@ -565,6 +565,33 @@ def compute_three_click_calibration(
     return H_w2i, (float(pin7[0]), float(pin7[1])), (float(pin10[0]), float(pin10[1]))
 
 
+def build_calib_pts_from_three_clicks(
+    bl_click: tuple[float, float],
+    br_click: tuple[float, float],
+    pin1_click: tuple[float, float],
+    vanishing_point: tuple[float, float],
+    back_of_lane_y: float,
+) -> np.ndarray:
+    """Convert 3 clicks + auto-detected lane perspective to a 5-row calib_pts
+    array in legacy-pipeline order: [1-pin, 7-pin, 10-pin, foul-L, foul-R].
+
+    The 7-pin and 10-pin image positions are projected from world via the
+    homography fit by ``compute_three_click_calibration``. Returned array
+    matches the column order of ``geometry.WORLD_POINTS`` so it can be fed
+    straight into ``homography.compute_homography(calib_pts, WORLD_POINTS)``.
+    """
+    _, pin7_img, pin10_img = compute_three_click_calibration(
+        bl_click, br_click, pin1_click, vanishing_point, back_of_lane_y,
+    )
+    return np.array([
+        list(pin1_click),
+        list(pin7_img),
+        list(pin10_img),
+        list(bl_click),
+        list(br_click),
+    ], dtype=float)
+
+
 def draw_pin_blobs_distinct(
     frame: np.ndarray,
     blobs: list[PinBlob],

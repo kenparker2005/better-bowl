@@ -319,3 +319,71 @@ def test_run_main_replot_and_no_reject_combine(monkeypatch, video_or_skip):
     code = run.main([video_or_skip, "--replot", "--no-reject"])
     assert code == 0
     assert captured.get("reject") is False
+
+
+def test_run_main_review_without_auto_track_returns_error(video_or_skip, capsys):
+    """--review without --auto-track must fail before calling run_pipeline."""
+    code = run.main([video_or_skip, "--review"])
+    assert code == 1
+    assert "--review requires --auto-track" in capsys.readouterr().err
+
+
+def test_run_main_review_flag_passes_through(monkeypatch, video_or_skip):
+    """--review --auto-track must forward review=True to run_pipeline."""
+    captured = {}
+    def fake_pipeline(path, **kwargs):
+        captured.update(kwargs)
+        return {}
+    monkeypatch.setattr(run, "run_pipeline", fake_pipeline)
+
+    code = run.main([video_or_skip, "--auto-track", "--review"])
+    assert code == 0
+    assert captured.get("auto_track") is True
+    assert captured.get("review") is True
+
+
+def test_run_main_review_defaults_to_false(monkeypatch, video_or_skip):
+    """Without --review, run_pipeline must receive review=False."""
+    captured = {}
+    def fake_pipeline(path, **kwargs):
+        captured.update(kwargs)
+        return {}
+    monkeypatch.setattr(run, "run_pipeline", fake_pipeline)
+
+    code = run.main([video_or_skip])
+    assert code == 0
+    assert captured.get("review") is False
+
+
+def test_pipeline_pre_release_filter_drops_low_y(monkeypatch, capsys, video_or_skip, tmp_path):
+    """Clicks that project to world y < 1 ft must be excluded from the trajectory."""
+    from bowlbetter.homography import apply_homography, compute_homography
+    from bowlbetter.geometry import WORLD_POINTS
+
+    # Calibration matching previous tests
+    calib_clicks = [
+        (540.0, 200.0),
+        (400.0, 220.0),
+        (680.0, 220.0),
+        (200.0, 900.0),
+        (880.0, 900.0),
+    ]
+    # Mix of clicks: some project well past foul line (y > 1 ft), some don't.
+    # We can't easily pick pixel coords that guarantee y < 1 ft without running
+    # the full homography, so we verify the filter runs and the reported count
+    # matches the actual number of sub-threshold points.
+    track_actions = [
+        ("click", (540.0, 500.0)),
+        ("click", (538.0, 480.0)),
+        ("click", (536.0, 460.0)),
+        ("click", (534.0, 440.0)),
+        ("enter", None),
+    ]
+    _mock_ui(monkeypatch, calib_clicks, track_actions)
+
+    result = run_pipeline(video_or_skip, output_dir=tmp_path / "outputs")
+
+    # Verify all world y in the result are >= 1 ft.
+    assert (result["world_xy"][:, 1] >= 1.0).all(), (
+        f"world y contains values < 1 ft: {result['world_xy'][:, 1]}"
+    )

@@ -12,10 +12,17 @@ def main(argv: list[str] | None = None) -> int:
     replot     = "--replot"     in argv;  argv = [a for a in argv if a != "--replot"]
     reject     = "--no-reject" not in argv; argv = [a for a in argv if a != "--no-reject"]
     auto_track = "--auto-track" in argv;  argv = [a for a in argv if a != "--auto-track"]
+    save_video = "--save-video" in argv;  argv = [a for a in argv if a != "--save-video"]
+    review     = "--review"     in argv;  argv = [a for a in argv if a != "--review"]
+
+    if review and not auto_track:
+        print("Error: --review requires --auto-track", file=sys.stderr)
+        return 1
 
     if len(argv) != 1:
         print(
-            "Usage: python run.py <video_path> [--replot] [--no-reject] [--auto-track]",
+            "Usage: python run.py <video_path> "
+            "[--replot] [--no-reject] [--auto-track] [--save-video] [--review]",
             file=sys.stderr,
         )
         return 1
@@ -29,7 +36,13 @@ def main(argv: list[str] | None = None) -> int:
         if replot:
             replot_from_cache(video_path, reject=reject)
         else:
-            run_pipeline(video_path, reject=reject, auto_track=auto_track)
+            run_pipeline(
+                video_path,
+                reject=reject,
+                auto_track=auto_track,
+                save_video=save_video,
+                review=review,
+            )
     except (RuntimeError, FileNotFoundError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
