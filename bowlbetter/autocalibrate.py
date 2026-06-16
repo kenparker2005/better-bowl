@@ -592,6 +592,171 @@ def build_calib_pts_from_three_clicks(
     ], dtype=float)
 
 
+def order_quad_corners(
+    pts: np.ndarray,
+) -> tuple[
+    tuple[float, float], tuple[float, float],
+    tuple[float, float], tuple[float, float],
+]:
+    """Order 4 image points as (BL, BR, TR, TL) — clockwise from bottom-left.
+
+    Bottom = larger image y (nearer the camera / foul line); top = smaller y
+    (toward the pins). Within each pair, smaller x is left.
+    """
+    pts = np.asarray(pts, dtype=float).reshape(-1, 2)
+    if len(pts) != 4:
+        raise ValueError(f"order_quad_corners expects 4 points, got {len(pts)}")
+    by_y = pts[np.argsort(pts[:, 1])]
+    top = by_y[:2]          # smaller y
+    bottom = by_y[2:]       # larger y
+    tl, tr = top[np.argsort(top[:, 0])]
+    bl, br = bottom[np.argsort(bottom[:, 0])]
+    return (
+        (float(bl[0]), float(bl[1])),
+        (float(br[0]), float(br[1])),
+        (float(tr[0]), float(tr[1])),
+        (float(tl[0]), float(tl[1])),
+    )
+
+
+def detect_lane_quad(
+    frame: np.ndarray,
+    roi_top_fraction: float = 0.15,
+    min_area_fraction: float = 0.05,
+) -> tuple[
+    tuple[float, float], tuple[float, float],
+    tuple[float, float], tuple[float, float],
+] | None:
+    """Auto-detect the lane as the dominant bright quadrilateral.
+
+    The lane surface is a large, bright, smooth region receding to the pins.
+    We threshold for bright pixels, take the largest region in the lower part
+    of the frame, and fit a 4-corner polygon to it. Returns the corners as
+    (BL, BR, TR, TL), or None if no plausible lane shape is found.
+
+    This is a best-effort pre-fill; the app lets the user nudge any corner.
+    """
+    if frame.ndim == 3:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = frame
+    h, w = gray.shape
+    blurred = cv2.GaussianBlur(gray, (7, 7), 0)
+
+    # Ignore the very top of the frame (ceiling/back wall) — the lane is below.
+    y_cut = int(h * roi_top_fraction)
+    work = blurred.copy()
+    work[:y_cut] = 0
+
+    _, mask = cv2.threshold(work, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    biggest = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(biggest) < min_area_fraction * h * w:
+        return None
+
+    # Try to approximate the contour with exactly 4 vertices; fall back to the
+    # min-area rotated rectangle (always 4 corners) if that doesn't converge.
+    peri = cv2.arcLength(biggest, True)
+    quad: np.ndarray | None = None
+    for eps_frac in (0.02, 0.03, 0.04, 0.05, 0.06, 0.08):
+        approx = cv2.approxPolyDP(biggest, eps_frac * peri, True)
+        if len(approx) == 4:
+            quad = approx.reshape(4, 2).astype(float)
+            break
+    if quad is None:
+        box = cv2.boxPoints(cv2.minAreaRect(biggest))
+        quad = np.asarray(box, dtype=float)
+
+    ordered = order_quad_corners(quad)
+    if not is_plausible_lane_quad(ordered, frame.shape):
+        return None
+    return ordered
+
+
+def is_plausible_lane_quad(
+    corners: tuple[
+        tuple[float, float], tuple[float, float],
+        tuple[float, float], tuple[float, float],
+    ],
+    frame_shape: tuple[int, ...],
+) -> bool:
+    """True if (BL, BR, TR, TL) looks like a lane seen from behind the bowler.
+
+    Guards against the detector returning the whole bright floor (which is NOT a
+    lane shape). A real lane: narrows sharply toward the pins (top edge much
+    shorter than the foul edge), recedes a good fraction of the frame height,
+    and doesn't fill the whole frame.
+    """
+    bl, br, tr, tl = (np.asarray(c, float) for c in corners)
+    h, w = frame_shape[:2]
+
+    bottom_w = abs(br[0] - bl[0])
+    top_w = abs(tr[0] - tl[0])
+    if bottom_w < 0.10 * w:                       # foul edge implausibly short
+        return False
+    if top_w > 0.75 * bottom_w:                   # not narrowing → not a receding lane
+        return False
+
+    vertical = (bl[1] + br[1]) / 2 - (tl[1] + tr[1]) / 2
+    if vertical < 0.20 * h:                        # too shallow to be a full lane
+        return False
+
+    area = 0.5 * abs(
+        (br[0] - bl[0]) * (tr[1] - bl[1]) - (tr[0] - bl[0]) * (br[1] - bl[1])
+    ) + 0.5 * abs(
+        (tr[0] - bl[0]) * (tl[1] - bl[1]) - (tl[0] - bl[0]) * (tr[1] - bl[1])
+    )
+    if area > 0.70 * w * h:                        # fills the frame → whole floor, not a lane
+        return False
+    return True
+
+
+def build_calib_pts_from_lane_quad(
+    bl: tuple[float, float],
+    br: tuple[float, float],
+    tr: tuple[float, float],
+    tl: tuple[float, float],
+) -> np.ndarray:
+    """Convert the 4 lane corners to the 5-row calib_pts the pipeline expects.
+
+    The lane is a known rectangle: foul corners at world y=0, back corners at
+    world y=60, both +/- HALF_LANE_FT across. Fitting a homography to those 4
+    well-spread corners is far better conditioned than clicking 3 distant pins.
+    The 1/7/10 pin image positions are then projected from USBC world geometry.
+
+    corners are image-space (BL, BR, TR, TL), clockwise from bottom-left.
+    Returns calib_pts in WORLD_POINTS order: [1-pin, 7-pin, 10-pin, BL, BR].
+    """
+    world_corners = np.array([
+        [-HALF_LANE_FT, 0.0],
+        [HALF_LANE_FT, 0.0],
+        [HALF_LANE_FT, PIN_DISTANCE_FT],
+        [-HALF_LANE_FT, PIN_DISTANCE_FT],
+    ], dtype=float)
+    image_corners = np.array([bl, br, tr, tl], dtype=float)
+
+    # world -> image, so we can place the pins from their USBC world coords.
+    H_w2i = compute_homography(world_corners, image_corners)
+    pin1 = apply_homography(H_w2i, np.array(PIN_1_WORLD_FT))
+    pin7 = apply_homography(H_w2i, np.array(PIN_7_WORLD_FT))
+    pin10 = apply_homography(H_w2i, np.array(PIN_10_WORLD_FT))
+
+    return np.array([
+        [float(pin1[0]), float(pin1[1])],
+        [float(pin7[0]), float(pin7[1])],
+        [float(pin10[0]), float(pin10[1])],
+        list(bl),
+        list(br),
+    ], dtype=float)
+
+
 def draw_pin_blobs_distinct(
     frame: np.ndarray,
     blobs: list[PinBlob],

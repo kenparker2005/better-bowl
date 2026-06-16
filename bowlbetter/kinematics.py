@@ -274,7 +274,51 @@ def densify_trajectory(
     dense_frames = np.arange(f0, f1 + 1)
     td = (dense_frames - f0) / fps
     world_dense = np.column_stack([np.polyval(cx, td), np.polyval(cy, td)])
+
+    # Trim endpoint overshoot: a polynomial fit can extrapolate past the real
+    # data at the first/last frame (e.g. drawing the ball ahead of where it was
+    # actually first detected). Keep only frames whose fitted down-lane position
+    # lies within the observed range.
+    y_lo, y_hi = float(clean_xy[:, 1].min()), float(clean_xy[:, 1].max())
+    keep = (world_dense[:, 1] >= y_lo) & (world_dense[:, 1] <= y_hi)
+    if keep.any():
+        dense_frames, world_dense = dense_frames[keep], world_dense[keep]
     return dense_frames, world_dense
+
+
+def smooth_radius_curve(
+    world_y: np.ndarray,
+    radii: np.ndarray,
+    query_world_y: np.ndarray,
+) -> np.ndarray:
+    """Smooth, monotonic ball radius (px) vs down-lane distance.
+
+    Fits ``radius = exp(a * world_y + b)`` — an exponential shrink that matches
+    perspective foreshortening (the ball gets smaller fast when close, then
+    levels off far away) with one robust outlier-rejection pass. Evaluated as a
+    single curve, so the drawn circle changes size consistently instead of
+    pulsing with the per-frame detection noise (which is ~25% at the back where
+    the ball is only a few pixels wide).
+    """
+    world_y = np.asarray(world_y, dtype=float)
+    radii = np.asarray(radii, dtype=float)
+    query = np.asarray(query_world_y, dtype=float)
+
+    valid = radii > 1.0
+    wy, rr = world_y[valid], radii[valid]
+    if len(rr) < 3:
+        fill = float(np.median(radii)) if len(radii) else 0.0
+        return np.full(len(query), fill)
+
+    logr = np.log(rr)
+    a, b = np.polyfit(wy, logr, 1)
+    resid = logr - (a * wy + b)
+    sd = np.std(resid)
+    if sd > 0:
+        keep = np.abs(resid) <= 2.0 * sd
+        if keep.sum() >= 3:
+            a, b = np.polyfit(wy[keep], logr[keep], 1)
+    return np.exp(a * query + b)
 
 
 def trajectory_metrics(

@@ -26,8 +26,13 @@ import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd
 
 from bowlbetter.analysis_video import render_analysis_video
+from bowlbetter.autocalibrate import (
+    build_calib_pts_from_lane_quad,
+    detect_lane_quad,
+)
 from bowlbetter.ball_detection import (
     detect_ball_in_window,
+    refine_ball_center,
     search_box_from_calibration,
 )
 from bowlbetter.ball_size import BallSizeModel, fit_ball_size_model
@@ -38,6 +43,7 @@ from bowlbetter.kinematics import (
     fit_trajectory,
     gate_detections,
     robust_speed_mph,
+    smooth_radius_curve,
     speed_profile,
     trajectory_metrics,
 )
@@ -46,14 +52,14 @@ from bowlbetter.plotting import plot_top_down
 
 _GENERIC_ERROR = "Couldn't analyze this video. Try a different calibration frame or upload a clearer shot."
 
-_CLICK_PROMPTS = [
-    ("BL corner", "Tap the LEFT corner of the foul line (where the foul line meets the left gutter)."),
-    ("BR corner", "Tap the RIGHT corner of the foul line (where the foul line meets the right gutter)."),
-    ("1-pin", "Tap the BOTTOM of the 1-pin (the centered front pin / headpin)."),
-    ("7-pin", "Tap the BOTTOM of the 7-pin (back-LEFT corner pin of the triangle)."),
-    ("10-pin", "Tap the BOTTOM of the 10-pin (back-RIGHT corner pin of the triangle)."),
-]
-_TOTAL_CLICKS = len(_CLICK_PROMPTS)
+# Four lane corners (clockwise from bottom-left), the calibration the app uses.
+_LANE_CORNERS = ["BL", "BR", "TR", "TL"]
+_LANE_CORNER_HELP = {
+    "BL": "BOTTOM-LEFT corner of the lane — where the foul line meets the LEFT gutter.",
+    "BR": "BOTTOM-RIGHT corner of the lane — where the foul line meets the RIGHT gutter.",
+    "TR": "BACK-RIGHT corner of the lane — where the lane meets the pin deck on the RIGHT.",
+    "TL": "BACK-LEFT corner of the lane — where the lane meets the pin deck on the LEFT.",
+}
 
 # Zoom-calibration: after a rough click, a square crop of this half-size (px in
 # the original frame) is magnified for a precise second click. half-size sets
@@ -111,14 +117,19 @@ def _extract_frame_at(video_path: Path, frame_idx: int) -> np.ndarray | None:
     return frame if ok else None
 
 
-def _annotated_frame(frame_rgb: np.ndarray, clicks: list[tuple[float, float]]) -> np.ndarray:
-    """Copy frame with yellow numeric labels at each prior click position."""
+def _draw_quad_overlay(
+    frame_rgb: np.ndarray, corners: dict[str, tuple[float, float]],
+) -> np.ndarray:
+    """Draw the lane quad (when all 4 present) plus each placed corner + label."""
     out = frame_rgb.copy()
-    for i, (x, y) in enumerate(clicks):
-        cv2.circle(out, (int(x), int(y)), 12, (255, 255, 0), 3)
+    if all(c in corners for c in _LANE_CORNERS):
+        pts = np.array([corners[c] for c in _LANE_CORNERS], np.int32)
+        cv2.polylines(out, [pts], isClosed=True, color=(0, 255, 255), thickness=3)
+    for label, (x, y) in corners.items():
+        cv2.circle(out, (int(x), int(y)), 10, (255, 0, 255), 3)
         cv2.putText(
-            out, str(i + 1), (int(x) + 18, int(y) + 6),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 0), 2, cv2.LINE_AA,
+            out, label, (int(x) + 14, int(y) + 6),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 0, 255), 2, cv2.LINE_AA,
         )
     return out
 
@@ -153,74 +164,51 @@ def fine_click_to_image(
     return (x0 + float(fine_xy[0]) * scale, y0 + float(fine_xy[1]) * scale)
 
 
-def _capture_clicks(frame_rgb: np.ndarray) -> list[tuple[float, float]] | None:
-    """Two-stage capture of the 5 calibration points: a rough click on the full
-    frame, then a precise click on a magnified crop. Returns clicks when all 5 done.
-
-    The two-stage flow exists because the homography is hypersensitive to click
-    error on the distant pins — a few pixels off warps the whole world projection.
+def _zoom_capture_point(
+    display_rgb: np.ndarray, frame_shape: tuple[int, ...], key_prefix: str, prompt: str,
+) -> tuple[float, float] | None:
+    """Two-stage zoom capture of ONE point: rough click on ``display_rgb``, then a
+    precise click on a magnified crop. Returns (x, y) in original-frame coords
+    when done, else None. Coarse click is held in session state per key_prefix.
     """
-    if "clicks" not in st.session_state:
-        st.session_state.clicks = []
-    clicks: list[tuple[float, float]] = st.session_state.clicks
-
-    if len(clicks) >= _TOTAL_CLICKS:
-        return clicks
-
-    i = len(clicks)
-    label, prompt = _CLICK_PROMPTS[i]
-    coarse = st.session_state.get("coarse_pending")
+    coarse_key = f"{key_prefix}_coarse"
+    coarse = st.session_state.get(coarse_key)
 
     if coarse is None:
-        st.subheader(f"Point {i + 1} of {_TOTAL_CLICKS}: {label} — step 1: rough click")
-        st.write(prompt + "  Click roughly near it; you'll fine-tune on a zoomed view next.")
-        annotated = _annotated_frame(frame_rgb, clicks)
-        result = streamlit_image_coordinates(annotated, key=f"coarse_{i}", width=_DISPLAY_WIDTH)
+        st.caption("Step 1: rough click near it — you'll fine-tune on a zoom next.")
+        result = streamlit_image_coordinates(
+            display_rgb, key=f"{key_prefix}_c", width=_DISPLAY_WIDTH,
+        )
         if result is not None:
-            scale = frame_rgb.shape[1] / _DISPLAY_WIDTH
-            st.session_state.coarse_pending = (
+            scale = frame_shape[1] / _DISPLAY_WIDTH
+            st.session_state[coarse_key] = (
                 float(result["x"]) * scale, float(result["y"]) * scale,
             )
             st.rerun()
         return None
 
-    # Fine stage: magnified crop around the rough click.
-    st.subheader(f"Point {i + 1} of {_TOTAL_CLICKS}: {label} — step 2: fine-tune")
-    st.write("Click the EXACT spot on the magnified view. The red cross marks your rough click.")
-    box = zoom_crop_box(coarse, frame_rgb.shape)
+    st.caption("Step 2: click the EXACT spot. Red cross = your rough click.")
+    box = zoom_crop_box(coarse, frame_shape)
     x0, y0, x1, y1 = box
-    crop = frame_rgb[y0:y1, x0:x1].copy()
+    crop = display_rgb[y0:y1, x0:x1].copy()
     cv2.drawMarker(
         crop, (int(round(coarse[0] - x0)), int(round(coarse[1] - y0))),
         (255, 0, 0), cv2.MARKER_CROSS, 24, 2,
     )
-    result = streamlit_image_coordinates(crop, key=f"fine_{i}", width=_ZOOM_DISPLAY_WIDTH)
-    if st.button("Use rough point as-is", key=f"use_coarse_{i}"):
-        clicks.append(coarse)
-        st.session_state.clicks = clicks
-        st.session_state.pop("coarse_pending", None)
-        st.rerun()
+    result = streamlit_image_coordinates(crop, key=f"{key_prefix}_f", width=_ZOOM_DISPLAY_WIDTH)
     if result is not None:
-        clicks.append(fine_click_to_image((result["x"], result["y"]), box, _ZOOM_DISPLAY_WIDTH))
-        st.session_state.clicks = clicks
-        st.session_state.pop("coarse_pending", None)
-        st.rerun()
+        st.session_state.pop(coarse_key, None)
+        return fine_click_to_image((result["x"], result["y"]), box, _ZOOM_DISPLAY_WIDTH)
     return None
 
 
-def _reset_clicks_button() -> None:
-    if st.button("Start over"):
-        st.session_state.clicks = []
-        st.session_state.pop("coarse_pending", None)
-        st.session_state.pop("calibration_confirmed", None)
-        st.rerun()
-
-
-def _build_calib_pts(clicks: list[tuple[float, float]]) -> np.ndarray:
-    """Reorder clicks from UI order [BL, BR, pin1, pin7, pin10] to WORLD_POINTS order
-    [pin1, pin7, pin10, BL, BR]."""
-    bl, br, pin1, pin7, pin10 = clicks
-    return np.array([pin1, pin7, pin10, bl, br], dtype=float)
+def _reset_lane_calibration() -> None:
+    st.session_state.pop("lane_corners", None)
+    st.session_state.pop("corner_target", None)
+    st.session_state.pop("calibration_confirmed", None)
+    for k in list(st.session_state.keys()):
+        if k.startswith("corner_") and k.endswith("_coarse"):
+            st.session_state.pop(k, None)
 
 
 def _draw_calibration_preview(
@@ -288,13 +276,15 @@ def _ball_size_model(calib_pts: np.ndarray) -> BallSizeModel:
 
 def _detect_world_trajectory(
     video_path: Path, calib_pts: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, BallSizeModel]:
+) -> tuple[np.ndarray, np.ndarray, BallSizeModel, dict[int, float], dict[int, tuple[float, float]]]:
     """Two-pass detection -> data-fitted size model -> world contact trajectory.
 
-    Returns (world_xy [N,2], frame_indices [N], size_model) BEFORE gating.
-    World positions use each detection's bottom-contact point (on the lane
-    plane) so the homography and metrics stay accurate. The fitted size model
-    gives the right ball radius at every depth for the video overlay.
+    Returns (world_xy [N,2], frame_indices [N], size_model, radius_by_frame,
+    center_by_frame) BEFORE gating. World positions use each detection's
+    bottom-contact point (on the lane plane) so the homography and metrics stay
+    accurate. radius_by_frame maps each detection frame to its MEASURED ball
+    radius (px); center_by_frame maps it to the REFINED ball center (px), snapped
+    onto the true ball so the drawn circle sits symmetrically on it.
 
     Bypasses run_pipeline's physics-correction stage, which deletes good
     early-ball frames when out-of-lane false positives poison its statistics.
@@ -321,10 +311,14 @@ def _detect_world_trajectory(
 
     dets.sort(key=lambda d: d.frame_idx)
     if not dets:
-        return np.zeros((0, 2)), np.zeros(0, dtype=int), default_model
+        return np.zeros((0, 2)), np.zeros(0, dtype=int), default_model, {}, {}
 
     world_all = [apply_homography(H, np.array(d.centroid)) for d in dets]
     frames_all = np.array([d.frame_idx for d in dets], dtype=int)
+    radius_by_frame = {
+        int(d.frame_idx): float(d.radius)
+        for d in dets if d.radius and d.radius > 1.0
+    }
 
     # Fit the ball-size model to the ACTUAL detected radii (in-lane only, so the
     # out-of-lane false positives don't skew it). Gives the right ball size at
@@ -335,7 +329,33 @@ def _detect_world_trajectory(
         if d.radius and d.radius > 1.0 and abs(w[0]) < 2.0 and 0.0 < w[1] < 62.0
     ]
     model = fit_ball_size_model(samples, vp_y, fallback=default_model)
-    return np.array(world_all), frames_all, model
+
+    # Re-read detection frames and snap each circle center onto the actual ball
+    # (the detection centroid is dragged off-center by the motion-blur trail).
+    # Wild snaps are rejected so this only ever sharpens the center.
+    det_by_frame = {int(d.frame_idx): d for d in dets}
+    last_frame = max(det_by_frame)
+    center_by_frame: dict[int, tuple[float, float]] = {}
+    cap = cv2.VideoCapture(str(video_path))
+    idx = 0
+    try:
+        while idx <= last_frame:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            d = det_by_frame.get(idx)
+            if d is not None:
+                exp_r = model.expected_radius(d.visual_center[1])
+                (cx, cy), _ = refine_ball_center(frame, d.visual_center, exp_r)
+                vx, vy = d.visual_center
+                if np.hypot(cx - vx, cy - vy) > 1.2 * max(exp_r, 1.0):
+                    cx, cy = vx, vy   # reject an implausible jump
+                center_by_frame[idx] = (float(cx), float(cy))
+            idx += 1
+    finally:
+        cap.release()
+
+    return np.array(world_all), frames_all, model, radius_by_frame, center_by_frame
 
 
 def main() -> None:
@@ -372,53 +392,84 @@ def main() -> None:
             value=default_idx,
         )
         if st.session_state.get("calib_frame_idx") != frame_idx:
-            st.session_state.clicks = []
-            st.session_state.pop("coarse_pending", None)
-            st.session_state.pop("calibration_confirmed", None)
+            _reset_lane_calibration()
             st.session_state.calib_frame_idx = frame_idx
 
         frame = _extract_frame_at(video_path, frame_idx)
         if frame is None:
             st.error(_GENERIC_ERROR)
             return
-
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-        clicks = _capture_clicks(frame_rgb)
-        if clicks is None:
+        corners: dict[str, tuple[float, float]] = st.session_state.setdefault("lane_corners", {})
+
+        st.write(
+            "Mark the **4 corners of the lane**: the two foul-line corners and the "
+            "two back corners by the pins. Try auto-detect first, then fix any that are off."
+        )
+        if st.button("Try auto-detect lane"):
+            quad = detect_lane_quad(frame)
+            if quad is not None:
+                bl, br, tr, tl = quad
+                st.session_state.lane_corners = {"BL": bl, "BR": br, "TR": tr, "TL": tl}
+                st.session_state.pop("corner_target", None)
+                st.rerun()
+            else:
+                st.warning("Couldn't auto-detect the lane — click the 4 corners yourself.")
+
+        # Which corner are we placing? An explicit nudge target, else the next missing one.
+        target = st.session_state.get("corner_target")
+        if target is None and len(corners) < len(_LANE_CORNERS):
+            target = next(c for c in _LANE_CORNERS if c not in corners)
+
+        if target is not None:
+            st.subheader(f"Place corner: {target}")
+            st.write(_LANE_CORNER_HELP[target])
+            pt = _zoom_capture_point(
+                _draw_quad_overlay(frame_rgb, corners), frame.shape,
+                f"corner_{target}", _LANE_CORNER_HELP[target],
+            )
+            if pt is not None:
+                corners[target] = pt
+                st.session_state.lane_corners = corners
+                st.session_state.pop("corner_target", None)
+                st.rerun()
             return
 
-        calib_pts = _build_calib_pts(clicks)
-
+        # All 4 placed — preview + nudge + confirm.
+        calib_pts = build_calib_pts_from_lane_quad(
+            corners["BL"], corners["BR"], corners["TR"], corners["TL"],
+        )
         preview = _draw_calibration_preview(frame_rgb, calib_pts)
-        if preview is None:
-            st.error("Calibration math failed (degenerate point arrangement). Start over.")
-            _reset_clicks_button()
-            return
-
-        st.success("Got all 5 calibration points.")
         st.subheader("Calibration preview")
         st.write(
-            "Cyan quadrilateral = projected lane outline. Magenta circles = your 5 click "
-            "positions labeled 1, 7, 10, BL, BR. The cyan box should hug the actual lane, "
-            "and the pin circles should sit on the actual pins."
+            "Cyan box = the lane the app will use. Magenta = derived pin positions. "
+            "If the box hugs the lane, run the analysis; otherwise fix a corner."
         )
-        st.image(preview, width=_DISPLAY_WIDTH, caption="Calibration preview")
+        st.image(preview if preview is not None else _draw_quad_overlay(frame_rgb, corners),
+                 width=_DISPLAY_WIDTH, caption="Calibration preview")
 
         if not st.session_state.get("calibration_confirmed", False):
-            col_continue, col_reset = st.columns(2)
-            if col_continue.button("Looks right - run analysis"):
+            fix = st.selectbox("Fix a corner", ["(none)"] + _LANE_CORNERS, index=0)
+            c1, c2 = st.columns(2)
+            if c1.button("Looks right - run analysis"):
                 st.session_state.calibration_confirmed = True
                 st.rerun()
-            with col_reset:
-                _reset_clicks_button()
+            if c2.button("Start over"):
+                _reset_lane_calibration()
+                st.rerun()
+            if fix != "(none)":
+                st.session_state.corner_target = fix
+                corners.pop(fix, None)
+                st.session_state.lane_corners = corners
+                st.rerun()
             return
-
-        _reset_clicks_button()
 
     output_dir = Path(tempfile.mkdtemp(prefix="bowlbetter_"))
     with st.spinner("Tracking the ball..."):
-        raw_xy, raw_frames, size_model = _detect_world_trajectory(video_path, calib_pts)
+        raw_xy, raw_frames, size_model, radius_by_frame, center_by_frame = (
+            _detect_world_trajectory(video_path, calib_pts)
+        )
 
     if len(raw_xy) == 0:
         st.error(_GENERIC_ERROR)
@@ -472,12 +523,53 @@ def main() -> None:
             # Draw the SMOOTH fitted trajectory, not the jittery raw detections:
             # the ball glides along one clean curve and the trail is smooth.
             dense_frames, dense_world = densify_trajectory(clean_xy, clean_frames, fps)
+            # Circle size = a single smooth perspective curve fit to the MEASURED
+            # radii (exponential shrink with distance). Tight at the back AND
+            # consistent — no per-frame pulsing from detection noise.
+            clean_radii = np.array([radius_by_frame.get(int(f), np.nan) for f in clean_frames])
+            ok_r = ~np.isnan(clean_radii)
+            if ok_r.sum() >= 3:
+                dense_radii = smooth_radius_curve(
+                    clean_xy[ok_r, 1], clean_radii[ok_r], dense_world[:, 1]
+                )
+            else:
+                dense_radii = None
             H_w2i = np.linalg.inv(compute_homography(calib_pts, WORLD_POINTS))
+
+            # Backbone center: smooth + monotonic, from the world trajectory.
+            # center = lane-contact projected, lifted one radius to the ball center.
+            contact_dense = np.array([apply_homography(H_w2i, w) for w in dense_world])
+            if dense_radii is not None:
+                radii_dense = dense_radii
+            else:
+                radii_dense = np.array([size_model.expected_radius(c[1]) for c in contact_dense])
+            center0 = np.column_stack([contact_dense[:, 0], contact_dense[:, 1] - radii_dense])
+
+            # Refinement as a SMALL, smooth correction toward the true ball center
+            # (the blur trail drags the raw detection off-center). A low-order fit
+            # of the per-frame offset keeps the monotonic backbone intact.
+            frame_to_i = {int(f): i for i, f in enumerate(dense_frames)}
+            off_f, off_dx, off_dy = [], [], []
+            for f in clean_frames:
+                fi = int(f)
+                if fi in center_by_frame and fi in frame_to_i:
+                    rc = center_by_frame[fi]
+                    i = frame_to_i[fi]
+                    off_f.append(fi)
+                    off_dx.append(rc[0] - center0[i, 0])
+                    off_dy.append(rc[1] - center0[i, 1])
+            centers = center0.copy()
+            if len(off_f) >= 4:
+                off_f = np.array(off_f, float)
+                px = np.polyfit(off_f, np.array(off_dx), 2)
+                py = np.polyfit(off_f, np.array(off_dy), 2)
+                centers[:, 0] += np.polyval(px, dense_frames.astype(float))
+                centers[:, 1] += np.polyval(py, dense_frames.astype(float))
+
             track = {}
-            for f, w in zip(dense_frames, dense_world):
-                contact = apply_homography(H_w2i, w)   # bottom of ball (lane plane)
-                r = float(size_model.expected_radius(contact[1]))
-                center = (float(contact[0]), float(contact[1]) - r)  # ball center above contact
+            for i, (f, w) in enumerate(zip(dense_frames, dense_world)):
+                r = float(radii_dense[i])
+                center = (float(centers[i, 0]), float(centers[i, 1]))
                 track[int(f)] = (center, (float(w[0]), float(w[1])), r)
 
             # Trim to the throw window so the clip is the action, not empty lane.
