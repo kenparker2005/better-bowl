@@ -177,3 +177,65 @@ def test_back_row_pins_at_correct_y(tmp_path):
     expected_back_y = PIN_DISTANCE_FT + 3.0 * (3.0 ** 0.5) / 2.0
     back_y = float(_PIN_XY[:, 1].max())
     assert back_y == pytest.approx(expected_back_y, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Pin numbering + board axis + stats panel (user-experience polish)
+# ---------------------------------------------------------------------------
+
+def test_pin_numbers_drawn_on_every_pin(tmp_path):
+    """Each of the 10 pins must carry a text label "1".."10"."""
+    raw, smoothed = _sample_data()
+    fig = plot_top_down(raw, smoothed, (0.5, 45.0), 0.0, tmp_path / "p.png")
+    labels = {t.get_text() for t in fig.axes[0].texts}
+    for n in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10"):
+        assert n in labels
+
+
+def test_board_axis_present_at_top(tmp_path):
+    """A second axis (twin x) carries the board-number scale."""
+    raw, smoothed = _sample_data()
+    fig = plot_top_down(raw, smoothed, (0.5, 45.0), 0.0, tmp_path / "p.png")
+    assert len(fig.axes) >= 2
+    board_ax = fig.axes[1]
+    assert "board" in (board_ax.get_xlabel() or "").lower()
+    # tick labels must include common board numbers
+    tick_labels = {t.get_text() for t in board_ax.get_xticklabels()}
+    assert {"5", "20", "35"}.issubset(tick_labels)
+
+
+def test_title_includes_entry_board(tmp_path):
+    """Title surfaces the entry board, the bowler-relevant number."""
+    raw, smoothed = _sample_data()
+    fig = plot_top_down(raw, smoothed, (0.5, 45.0), 1.6, tmp_path / "p.png")
+    title = fig.axes[0].get_title()
+    assert "Entry Board" in title
+
+
+def test_stats_panel_shows_breakpoint_board(tmp_path):
+    """The stats panel must include the breakpoint expressed as a board number."""
+    raw, smoothed = _sample_data()
+    fig = plot_top_down(raw, smoothed, (0.5, 45.0), 0.0, tmp_path / "p.png")
+    blob = " ".join(t.get_text() for t in fig.axes[0].texts)
+    assert "Breakpoint" in blob
+    assert "board" in blob
+
+
+# ---------------------------------------------------------------------------
+# Board math
+# ---------------------------------------------------------------------------
+
+def test_x_ft_to_board_center_is_twenty():
+    from bowlbetter.plotting import x_ft_to_board
+    assert x_ft_to_board(0.0) == pytest.approx(20.0)
+
+
+def test_x_ft_to_board_right_edge_is_board_one():
+    from bowlbetter.plotting import x_ft_to_board
+    # Right edge of the lane (x = +HALF_LANE) should be very close to board 1.
+    assert x_ft_to_board(HALF_LANE_FT) == pytest.approx(0.5, abs=0.1)
+
+
+def test_x_ft_to_board_left_edge_is_board_thirtynine():
+    from bowlbetter.plotting import x_ft_to_board
+    assert x_ft_to_board(-HALF_LANE_FT) == pytest.approx(39.5, abs=0.1)
