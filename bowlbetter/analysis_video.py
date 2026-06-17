@@ -15,7 +15,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from bowlbetter.geometry import HALF_LANE_FT, PIN_DISTANCE_FT
+from bowlbetter.geometry import HALF_LANE_FT, PIN_DISTANCE_FT, WORLD_POINTS
+from bowlbetter.homography import apply_homography, compute_homography
 
 # BGR colours (frames are processed in BGR, converted to RGB at write time).
 _COL_LANE = (0, 255, 255)     # yellow lane outline
@@ -68,8 +69,24 @@ def _render_minimap(world_path: np.ndarray) -> np.ndarray:
 
 
 def _lane_polygon(calib_pts: np.ndarray) -> np.ndarray:
-    _, pin7, pin10, fl_l, fl_r = calib_pts
-    return np.array([fl_l, fl_r, pin10, pin7], dtype=np.int32)
+    """Lane outline (BL, BR, TR, TL) in image space.
+
+    Projected from the lane's WORLD rectangle — full lane width (±HALF_LANE_FT)
+    at the foul line (y=0) and at the pins (y=60). Using the world rectangle
+    keeps the corners on the actual lane edges; the earlier version used the
+    7/10-pin positions, which sit inside the lane (±1.5 ft) and behind the
+    foul-to-pin span, so the back corners cut in to the pins.
+    """
+    H_w2i = np.linalg.inv(compute_homography(calib_pts, WORLD_POINTS))
+    world_corners = [
+        (-HALF_LANE_FT, 0.0),
+        (HALF_LANE_FT, 0.0),
+        (HALF_LANE_FT, PIN_DISTANCE_FT),
+        (-HALF_LANE_FT, PIN_DISTANCE_FT),
+    ]
+    return np.array(
+        [apply_homography(H_w2i, np.array(c)) for c in world_corners], dtype=np.int32
+    )
 
 
 def render_analysis_video(
