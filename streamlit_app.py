@@ -26,16 +26,11 @@ import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd
 
 from bowlbetter.analysis_video import render_analysis_video
+from bowlbetter.analyze import detect_world_trajectory
 from bowlbetter.autocalibrate import (
     build_calib_pts_from_lane_quad,
     detect_lane_quad,
 )
-from bowlbetter.ball_detection import (
-    detect_ball_in_window,
-    refine_ball_center,
-    search_box_from_calibration,
-)
-from bowlbetter.ball_size import BallSizeModel, fit_ball_size_model
 from bowlbetter.geometry import HALF_LANE_FT, PIN_DISTANCE_FT, WORLD_POINTS
 from bowlbetter.homography import apply_homography, compute_homography
 from bowlbetter.kinematics import (
@@ -85,15 +80,6 @@ _REFERENCE_CALIB = {
         [699.05, 811.70],   # BR
     ]),
 }
-
-# Default ball-size model — v1 hack to skip the interactive 2-click calibration
-# in bowlbetter/ball_size.py. cal_image_y + cal_radius_px taken from the test
-# video data/Img 5284.mp4's hand-tuned calibration; vp_image_y is computed
-# per-video from calib_pts. Works for phone-from-behind shots; off for very
-# different camera setups. v2: 4th tap for ball-size, or auto-detect.
-_DEFAULT_CAL_IMAGE_Y = 664.8
-_DEFAULT_CAL_RADIUS_PX = 24.0
-
 
 def _save_upload_to_temp(uploaded_file) -> Path:
     suffix = Path(uploaded_file.name).suffix or ".mp4"
@@ -248,115 +234,6 @@ def _draw_calibration_preview(
     return out
 
 
-def _vanishing_point_y_from_calib_pts(calib_pts: np.ndarray) -> float:
-    """Image-y of where left and right lane edges converge. Mirrors the helper in ball_size.py."""
-    _, pin7, pin10, fl_l, fl_r = calib_pts
-    dx1 = float(pin7[0] - fl_l[0]); dy1 = float(pin7[1] - fl_l[1])
-    dx2 = float(pin10[0] - fl_r[0]); dy2 = float(pin10[1] - fl_r[1])
-    ddx = float(fl_r[0] - fl_l[0]); ddy = float(fl_r[1] - fl_l[1])
-    det = dx1 * (-dy2) - (-dx2) * dy1
-    if abs(det) < 1e-6:
-        return float(min(pin7[1], pin10[1])) - 200.0
-    t = (ddx * (-dy2) - (-dx2) * ddy) / det
-    return float(fl_l[1]) + t * dy1
-
-
-def _ball_size_model(calib_pts: np.ndarray) -> BallSizeModel:
-    """Default perspective ball-size model (skips the interactive 2-click step).
-
-    cal_image_y / cal_radius_px are hand-tuned defaults; vp_image_y is computed
-    per-video from calib_pts so the foreshortening scale tracks the camera.
-    """
-    return BallSizeModel(
-        cal_image_y=_DEFAULT_CAL_IMAGE_Y,
-        cal_radius_px=_DEFAULT_CAL_RADIUS_PX,
-        vp_image_y=_vanishing_point_y_from_calib_pts(calib_pts),
-    )
-
-
-def _detect_world_trajectory(
-    video_path: Path, calib_pts: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, BallSizeModel, dict[int, float], dict[int, tuple[float, float]]]:
-    """Two-pass detection -> data-fitted size model -> world contact trajectory.
-
-    Returns (world_xy [N,2], frame_indices [N], size_model, radius_by_frame,
-    center_by_frame) BEFORE gating. World positions use each detection's
-    bottom-contact point (on the lane plane) so the homography and metrics stay
-    accurate. radius_by_frame maps each detection frame to its MEASURED ball
-    radius (px); center_by_frame maps it to the REFINED ball center (px), snapped
-    onto the true ball so the drawn circle sits symmetrically on it.
-
-    Bypasses run_pipeline's physics-correction stage, which deletes good
-    early-ball frames when out-of-lane false positives poison its statistics.
-    """
-    H = compute_homography(calib_pts, WORLD_POINTS)
-    default_model = _ball_size_model(calib_pts)
-    vp_y = _vanishing_point_y_from_calib_pts(calib_pts)
-
-    search_box = search_box_from_calibration(calib_pts)
-    early_box = (500, search_box[1], 850, search_box[3])
-
-    dets = []
-    try:
-        dets += detect_ball_in_window(
-            video_path, early_box, detect_start=30, detect_end=60,
-            max_area=8000, stop_at_pin_deck=False, use_hough=False, size_model=default_model,
-        )
-    except RuntimeError:
-        pass
-    try:
-        dets += detect_ball_in_window(video_path, search_box, size_model=default_model)
-    except RuntimeError:
-        pass
-
-    dets.sort(key=lambda d: d.frame_idx)
-    if not dets:
-        return np.zeros((0, 2)), np.zeros(0, dtype=int), default_model, {}, {}
-
-    world_all = [apply_homography(H, np.array(d.centroid)) for d in dets]
-    frames_all = np.array([d.frame_idx for d in dets], dtype=int)
-    radius_by_frame = {
-        int(d.frame_idx): float(d.radius)
-        for d in dets if d.radius and d.radius > 1.0
-    }
-
-    # Fit the ball-size model to the ACTUAL detected radii (in-lane only, so the
-    # out-of-lane false positives don't skew it). Gives the right ball size at
-    # every depth instead of a hardcoded default tuned to one video.
-    samples = [
-        (d.visual_center[1], d.radius)
-        for d, w in zip(dets, world_all)
-        if d.radius and d.radius > 1.0 and abs(w[0]) < 2.0 and 0.0 < w[1] < 62.0
-    ]
-    model = fit_ball_size_model(samples, vp_y, fallback=default_model)
-
-    # Re-read detection frames and snap each circle center onto the actual ball
-    # (the detection centroid is dragged off-center by the motion-blur trail).
-    # Wild snaps are rejected so this only ever sharpens the center.
-    det_by_frame = {int(d.frame_idx): d for d in dets}
-    last_frame = max(det_by_frame)
-    center_by_frame: dict[int, tuple[float, float]] = {}
-    cap = cv2.VideoCapture(str(video_path))
-    idx = 0
-    try:
-        while idx <= last_frame:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            d = det_by_frame.get(idx)
-            if d is not None:
-                exp_r = model.expected_radius(d.visual_center[1])
-                (cx, cy), _ = refine_ball_center(frame, d.visual_center, exp_r)
-                vx, vy = d.visual_center
-                if np.hypot(cx - vx, cy - vy) > 1.2 * max(exp_r, 1.0):
-                    cx, cy = vx, vy   # reject an implausible jump
-                center_by_frame[idx] = (float(cx), float(cy))
-            idx += 1
-    finally:
-        cap.release()
-
-    return np.array(world_all), frames_all, model, radius_by_frame, center_by_frame
-
 
 def main() -> None:
     st.set_page_config(page_title="Better Bowl", page_icon=":bowling:")
@@ -468,7 +345,7 @@ def main() -> None:
     output_dir = Path(tempfile.mkdtemp(prefix="bowlbetter_"))
     with st.spinner("Tracking the ball..."):
         raw_xy, raw_frames, size_model, radius_by_frame, center_by_frame = (
-            _detect_world_trajectory(video_path, calib_pts)
+            detect_world_trajectory(video_path, calib_pts)
         )
 
     if len(raw_xy) == 0:
