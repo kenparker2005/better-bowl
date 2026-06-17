@@ -1,4 +1,16 @@
+# Core CV / analysis pipeline
 matplotlib>=3.7
 numpy>=1.24
 opencv-python>=4.10
+
+# Web app (streamlit_app.py)
+streamlit>=1.30
+streamlit-image-coordinates>=0.1.6
+pandas>=2.0
+
+# Annotated H.264 tracking video
+imageio>=2.30
+imageio-ffmpeg>=0.4
+
+# Tests
 pytest>=7.4
