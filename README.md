@@ -14,12 +14,20 @@ batch harness** for analyzing many shots and grading them automatically.
 
 ## What it produces
 
-- **Top-down trajectory** plot of the ball's path down the lane
-- **Entry angle** (degrees into the pocket) and **breakpoint** (where the ball is furthest out before hooking)
-- **Ball speed** — release, entry, and average (mph), plus a speed-vs-distance graph
-- **Entry board** and **total hook**
-- An **annotated tracking video**: the ball circled and tracked, the trajectory drawing itself, and a top-down minimap that fills in as the ball travels
-- A **per-frame data table** (downloadable CSV)
+- **Top-down trajectory plot** rendered as a real bowling lane: numbered pins
+  (1–10 in USBC layout), board-number axis along the top (board 20 = center),
+  and a stats panel with release board, breakpoint board, entry board, and
+  entry angle
+- **Entry angle** (degrees into the pocket) and **breakpoint** (where the ball
+  is furthest out before hooking) — both in feet *and* as a board number
+- **Ball speed** — release, entry, and average (mph), plus a speed-vs-distance
+  graph fit with a constant-deceleration physics model
+- **Total hook** and entry-board number
+- An **annotated tracking video** (H.264 via imageio-ffmpeg): the ball circled
+  and tracked with a snapped, smoothed center; the trajectory drawing itself;
+  a top-down minimap filling in as the ball travels; trimmed to the throw
+  window so you're watching action, not empty lane
+- A **per-frame data table** (downloadable CSV) — frame, time, x, y, board
 
 ## Requirements
 
@@ -122,8 +130,34 @@ better-bowl-app/
 pytest
 ```
 
-The suite (~300 tests) covers the geometry, detection, kinematics, scoring, and
+303 tests covering the geometry, ball detection, kinematic gate, smoothing,
+plot rendering (pin numbers, board axis, stats panel), plausibility score, and
 calibration math.
+
+## Restore points
+
+The current working state is tagged so future changes can't quietly break it.
+
+```bash
+git tag                          # list restore points
+git checkout v1-working          # look at the v1 known-good
+git reset --hard v1-working      # restore back to v1
+```
+
+## Common gotchas
+
+- **Use `python`, not `py`, on Windows with Anaconda.** The `(base)` env has
+  numpy / opencv / streamlit / imageio-ffmpeg installed; the bare `py` launcher
+  doesn't. Same for the app: `python -m streamlit run streamlit_app.py`.
+- **Stale Streamlit server.** Closing the terminal can leave a Python process
+  listening on port 8501 with old code in memory, so a fresh `streamlit run`
+  silently picks port 8502 and your browser at 8501 still shows the old code.
+  Always restart with:
+  ```powershell
+  Get-Process python,streamlit -ErrorAction SilentlyContinue | Stop-Process -Force
+  python -m streamlit run streamlit_app.py
+  ```
+  Confirm it prints `Local URL: http://localhost:8501` (not 8502).
 
 ## Reference
 
